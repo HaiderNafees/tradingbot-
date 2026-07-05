@@ -1,0 +1,311 @@
+//@version=5
+strategy("Phase 6: Momentum + SMC Combined Strategy", overlay=true, initial_capital=10000, default_qty_type=strategy.percent_of_equity, default_qty_value=100, commission_type=strategy.commission.percent, commission_value=0.1)
+
+// ==================== INPUT PARAMETERS ====================
+
+// Strategy Mode
+strategyMode = input.string("COMBINED", "Strategy Mode", options=["MOMENTUM", "SMC", "COMBINED"], group="Strategy Settings")
+
+// Momentum Parameters
+resistancePeriod = input.int(20, "Resistance Period", minval=5, maxval=50, group="Momentum Settings")
+volumeSurgeMult = input.float(1.5, "Volume Surge Multiplier", minval=1.0, maxval=3.0, step=0.1, group="Momentum Settings")
+rsiPeriod = input.int(14, "RSI Period", minval=5, maxval=30, group="Momentum Settings")
+rsiEntryMin = input.int(50, "RSI Entry Minimum", minval=30, maxval=70, group="Momentum Settings")
+rsiEntryMax = input.int(75, "RSI Entry Maximum", minval=50, maxval=90, group="Momentum Settings")
+rsiExit = input.int(75, "RSI Exit Level", minval=50, maxval=90, group="Momentum Settings")
+
+// SMC Parameters
+mssLookback = input.int(20, "MSS Lookback Period", minval=5, maxval=50, group="SMC Settings")
+orderBlockLookback = input.int(10, "Order Block Lookback", minval=5, maxval=30, group="SMC Settings")
+liquiditySweepLookback = input.int(10, "Liquidity Sweep Lookback", minval=5, maxval=30, group="SMC Settings")
+fvgThreshold = input.float(0.001, "FVG Threshold (0.1% = 0.001)", minval=0.0001, maxval=0.01, step=0.0001, group="SMC Settings")
+
+// Risk Management
+stopLossPct = input.float(2.0, "Stop Loss %", minval=0.5, maxval=10.0, step=0.1, group="Risk Management") / 100
+takeProfitPct = input.float(4.0, "Take Profit %", minval=1.0, maxval=20.0, step=0.1, group="Risk Management") / 100
+
+// Filter Settings
+useVolumeFilter = input.bool(true, "Use Volume Filter", group="Filter Settings")
+volumeMAPeriod = input.int(20, "Volume MA Period", minval=5, maxval=50, group="Filter Settings")
+volumeThresholdMult = input.float(0.8, "Volume Threshold Multiplier", minval=0.5, maxval=2.0, step=0.1, group="Filter Settings")
+
+useVolatilityFilter = input.bool(true, "Use Volatility Filter", group="Filter Settings")
+atrPeriod = input.int(14, "ATR Period", minval=5, maxval=30, group="Filter Settings")
+atrThresholdLow = input.float(0.01, "ATR Threshold Low", minval=0.005, maxval=0.05, step=0.005, group="Filter Settings")
+atrThresholdHigh = input.float(0.05, "ATR Threshold High", minval=0.02, maxval=0.10, step=0.01, group="Filter Settings")
+
+// Session Filter (for intraday)
+useSessionFilter = input.bool(false, "Use Session Filter", group="Filter Settings")
+tradingHoursStart = input.int(9, "Trading Hours Start", minval=0, maxval=23, group="Filter Settings")
+tradingHoursEnd = input.int(16, "Trading Hours End", minval=0, maxval=23, group="Filter Settings")
+
+// Visual Settings
+showSignals = input.bool(true, "Show Signals on Chart", group="Visual Settings")
+showSLTP = input.bool(true, "Show SL/TP Levels", group="Visual Settings")
+showOrderBlocks = input.bool(true, "Show Order Blocks", group="Visual Settings")
+showFVG = input.bool(true, "Show Fair Value Gaps", group="Visual Settings")
+
+// ==================== INDICATOR CALCULATIONS ====================
+
+// Common Indicators
+volumeMA = ta.sma(volume, volumeMAPeriod)
+atr = ta.atr(atrPeriod)
+atrPct = atr / close
+rsi = ta.rsi(close, rsiPeriod)
+
+// Momentum Breakout Indicators
+resistance = ta.highest(close, resistancePeriod)
+support = ta.lowest(close, resistancePeriod)
+
+// ==================== SMC INDICATORS ====================
+
+// Swing Highs and Lows
+swingHigh = high == ta.highest(high, 5)
+swingLow = low == ta.lowest(low, 5)
+
+// Market Structure Shift (MSS)
+var float lastSwingHigh = na
+var float lastSwingLow = na
+var int swingHighCount = 0
+var int swingLowCount = 0
+var string marketStructure = "Neutral"
+
+if swingHigh
+    lastSwingHigh := high
+    swingHighCount := swingHighCount + 1
+if swingLow
+    lastSwingLow := low
+    swingLowCount := swingLowCount + 1
+
+// Determine market structure
+if swingHighCount >= 2 and swingLowCount >= 2
+    recentSwingHighs = ta.highest(high, mssLookback)
+    recentSwingLows = ta.lowest(low, mssLookback)
+    
+    // Check for bullish structure (higher highs and higher lows)
+    if high > ta.highest(high, mssLookback)[1] and low > ta.lowest(low, mssLookback)[1]
+        marketStructure := "Bullish"
+    // Check for bearish structure (lower highs and lower lows)
+    else if high < ta.highest(high, mssLookback)[1] and low < ta.lowest(low, mssLookback)[1]
+        marketStructure := "Bearish"
+    else
+        marketStructure := "Neutral"
+
+// Order Blocks
+var float bullishOBHigh = na
+var float bullishOBLow = na
+var float bearishOBHigh = na
+var float bearishOBLow = na
+
+// Detect bearish order blocks (for longs)
+strongDownCandle = close < open and close < open[1]
+if strongDownCandle
+    bullishOBHigh := high
+    bullishOBLow := low
+
+// Detect bullish order blocks (for shorts)
+strongUpCandle = close > open and close > open[1]
+if strongUpCandle
+    bearishOBHigh := high
+    bearishOBLow := low
+
+// Liquidity Sweeps
+var bool recentBullishSweep = false
+var bool recentBearishSweep = false
+
+// Check for bullish liquidity sweep (price swept swing low then reversed)
+if low < ta.lowest(low, liquiditySweepLookback)[1] and close > open
+    recentBullishSweep := true
+else
+    recentBullishSweep := false
+
+// Check for bearish liquidity sweep (price swept swing high then reversed)
+if high > ta.highest(high, liquiditySweepLookback)[1] and close < open
+    recentBearishSweep := true
+else
+    recentBearishSweep := false
+
+// Fair Value Gaps (FVG)
+var float fvgHigh = na
+var float fvgLow = na
+var string fvgType = "None"
+
+// Bullish FVG: gap between candle 1 high and candle 3 low
+bullishFVG = low[1] > high[2]
+bearishFVG = high[1] < low[2]
+
+if bullishFVG
+    fvgSize = (low[1] - high[2]) / close
+    if fvgSize > fvgThreshold
+        fvgHigh := low[1]
+        fvgLow := high[2]
+        fvgType := "Bullish"
+
+if bearishFVG
+    fvgSize = (low[2] - high[1]) / close
+    if fvgSize > fvgThreshold
+        fvgHigh := low[2]
+        fvgLow := high[1]
+        fvgType := "Bearish"
+
+// ==================== FILTER CONDITIONS ====================
+
+// Volume Filter
+volumePass = useVolumeFilter ? (volume > volumeMA * volumeThresholdMult) : true
+
+// Volatility Filter
+volatilityPass = useVolatilityFilter ? (atrPct >= atrThresholdLow and atrPct <= atrThresholdHigh) : true
+
+// Session Filter
+sessionPass = useSessionFilter ? (hour >= tradingHoursStart and hour < tradingHoursEnd) : true
+
+// ==================== MOMENTUM SIGNALS ====================
+
+breakoutUp = close > resistance[1] and close[1] <= resistance[2]
+breakoutDown = close < support[1] and close[1] >= support[2]
+volumeSurge = volume > volumeMA * volumeSurgeMult
+
+momentumBuy = breakoutUp and volumeSurge and rsi >= rsiEntryMin and rsi <= rsiEntryMax and volumePass and volatilityPass and sessionPass
+momentumSell = breakoutDown or rsi > rsiExit
+
+// ==================== SMC SIGNALS ====================
+
+// Bullish SMC conditions
+smcBullishStructure = marketStructure == "Bullish"
+smcBullishSweep = recentBullishSweep
+smcValidBullishOB = not na(bullishOBLow)
+smcNoBearishFVG = fvgType != "Bearish"
+
+smcBuy = smcBullishStructure and smcBullishSweep and smcValidBullishOB and smcNoBearishFVG
+
+// Bearish SMC conditions
+smcBearishStructure = marketStructure == "Bearish"
+smcBearishSweep = recentBearishSweep
+smcValidBearishOB = not na(bearishOBHigh)
+smcNoBullishFVG = fvgType != "Bullish"
+
+smcSell = smcBearishStructure and smcBearishSweep and smcValidBearishOB and smcNoBullishFVG
+
+// ==================== COMBINED SIGNALS ====================
+
+// Combined mode: require both Momentum AND SMC, with no opposing liquidity sweep
+combinedBuy = momentumBuy and smcBuy and not recentBearishSweep
+combinedSell = momentumSell and smcSell and not recentBullishSweep
+
+// ==================== FINAL SIGNALS ====================
+
+buySignal = strategyMode == "MOMENTUM" ? momentumBuy : strategyMode == "SMC" ? smcBuy : combinedBuy
+sellSignal = strategyMode == "MOMENTUM" ? momentumSell : strategyMode == "SMC" ? smcSell : combinedSell
+
+// ==================== STRATEGY EXECUTION ====================
+
+// Calculate position size based on risk
+riskAmount = strategy.equity * 0.02  // 2% risk per trade
+positionSize = riskAmount / (close * stopLossPct)
+
+// Entry conditions
+if buySignal and strategy.position_size == 0
+    strategy.entry("Long", strategy.long, qty=positionSize)
+    strategy.exit("Long Exit", "Long", stop=close * (1 - stopLossPct), limit=close * (1 + takeProfitPct))
+
+if sellSignal and strategy.position_size > 0
+    strategy.close("Long", comment="Signal Exit")
+
+// ==================== VISUAL ELEMENTS ====================
+
+// Buy/Sell Signals
+plotshape(buySignal and showSignals, title="Buy Signal", location=location.belowbar, color=color.green, style=shape.triangleup, size=size.normal)
+plotshape(sellSignal and showSignals, title="Sell Signal", location=location.abovebar, color=color.red, style=shape.triangledown, size=size.normal)
+
+// Order Blocks
+plot(showOrderBlocks and not na(bullishOBLow) ? bullishOBLow : na, title="Bullish OB Low", color=color.new(color.green, 70), style=plot.style_linebr, linewidth=2)
+plot(showOrderBlocks and not na(bullishOBHigh) ? bullishOBHigh : na, title="Bullish OB High", color=color.new(color.green, 70), style=plot.style_linebr, linewidth=2)
+
+plot(showOrderBlocks and not na(bearishOBLow) ? bearishOBLow : na, title="Bearish OB Low", color=color.new(color.red, 70), style=plot.style_linebr, linewidth=2)
+plot(showOrderBlocks and not na(bearishOBHigh) ? bearishOBHigh : na, title="Bearish OB High", color=color.new(color.red, 70), style=plot.style_linebr, linewidth=2)
+
+// Fair Value Gaps
+plot(showFVG and fvgType == "Bullish" ? fvgHigh : na, title="Bullish FVG High", color=color.new(color.green, 80), style=plot.style_linebr, linewidth=1)
+plot(showFVG and fvgType == "Bullish" ? fvgLow : na, title="Bullish FVG Low", color=color.new(color.green, 80), style=plot.style_linebr, linewidth=1)
+
+plot(showFVG and fvgType == "Bearish" ? fvgHigh : na, title="Bearish FVG High", color=color.new(color.red, 80), style=plot.style_linebr, linewidth=1)
+plot(showFVG and fvgType == "Bearish" ? fvgLow : na, title="Bearish FVG Low", color=color.new(color.red, 80), style=plot.style_linebr, linewidth=1)
+
+// SL/TP Levels for current position
+var float slLevel = na
+var float tpLevel = na
+
+if strategy.position_size > 0
+    slLevel := strategy.position_avg_price * (1 - stopLossPct)
+    tpLevel := strategy.position_avg_price * (1 + takeProfitPct)
+else
+    slLevel := na
+    tpLevel := na
+
+plot(showSLTP and not na(slLevel) ? slLevel : na, title="Stop Loss", color=color.red, style=plot.style_linebr, linewidth=2)
+plot(showSLTP and not na(tpLevel) ? tpLevel : na, title="Take Profit", color=color.green, style=plot.style_linebr, linewidth=2)
+
+// ==================== ALERT CONDITIONS ====================
+
+alertcondition(buySignal, title="Buy Signal", message="Phase 6 Buy Signal detected for {{ticker}} on {{interval}}")
+alertcondition(sellSignal, title="Sell Signal", message="Phase 6 Sell Signal detected for {{ticker}} on {{interval}}")
+
+// ==================== BACKTEST RESULTS TABLE ====================
+
+var table backtestTable = table.new(position.top_right, 2, 6, bgcolor=color.new(color.black, 80), border_width=1)
+
+if barstate.islast
+    table.cell(backtestTable, 0, 0, "Total Trades", text_color=color.white, text_size=size.small)
+    table.cell(backtestTable, 1, 0, str.tostring(strategy.closedtrades), text_color=color.white, text_size=size.small)
+    
+    table.cell(backtestTable, 0, 1, "Win Rate", text_color=color.white, text_size=size.small)
+    winRate = strategy.wintrades / strategy.closedtrades * 100 if strategy.closedtrades > 0 else 0
+    table.cell(backtestTable, 1, 1, str.tostring(winRate, "#.##") + "%", text_color=winRate >= 70 ? color.green : color.red, text_size=size.small)
+    
+    table.cell(backtestTable, 0, 2, "Net Profit", text_color=color.white, text_size=size.small)
+    table.cell(backtestTable, 1, 2, str.tostring(strategy.netprofit, "#.##"), text_color=strategy.netprofit >= 0 ? color.green : color.red, text_size=size.small)
+    
+    table.cell(backtestTable, 0, 3, "Profit Factor", text_color=color.white, text_size=size.small)
+    profitFactor = strategy.grossprofit / abs(strategy.grossloss) if strategy.grossloss != 0 else 0
+    table.cell(backtestTable, 1, 3, str.tostring(profitFactor, "#.##"), text_color=profitFactor >= 1.5 ? color.green : color.red, text_size=size.small)
+    
+    table.cell(backtestTable, 0, 4, "Max Drawdown", text_color=color.white, text_size=size.small)
+    table.cell(backtestTable, 1, 4, str.tostring(strategy.max_drawdown, "#.##") + "%", text_color=color.red, text_size=size.small)
+    
+    table.cell(backtestTable, 0, 5, "Strategy", text_color=color.white, text_size=size.small)
+    table.cell(backtestTable, 1, 5, strategyMode, text_color=color.yellow, text_size=size.small)
+
+// ==================== INFO PANEL ====================
+
+var table infoPanel = table.new(position.top_left, 2, 8, bgcolor=color.new(color.black, 80), border_width=1)
+
+if barstate.islast
+    table.cell(infoPanel, 0, 0, "Strategy Mode", text_color=color.white, text_size=size.small)
+    table.cell(infoPanel, 1, 0, strategyMode, text_color=color.yellow, text_size=size.small)
+    
+    table.cell(infoPanel, 0, 1, "Market Structure", text_color=color.white, text_size=size.small)
+    structureColor = marketStructure == "Bullish" ? color.green : marketStructure == "Bearish" ? color.red : color.gray
+    table.cell(infoPanel, 1, 1, marketStructure, text_color=structureColor, text_size=size.small)
+    
+    table.cell(infoPanel, 0, 2, "RSI", text_color=color.white, text_size=size.small)
+    rsiColor = rsi > 70 ? color.red : rsi < 30 ? color.green : color.white
+    table.cell(infoPanel, 1, 2, str.tostring(rsi, "#.##"), text_color=rsiColor, text_size=size.small)
+    
+    table.cell(infoPanel, 0, 3, "ATR %", text_color=color.white, text_size=size.small)
+    atrColor = atrPct > atrThresholdHigh ? color.red : atrPct < atrThresholdLow ? color.gray : color.white
+    table.cell(infoPanel, 1, 3, str.tostring(atrPct * 100, "#.##") + "%", text_color=atrColor, text_size=size.small)
+    
+    table.cell(infoPanel, 0, 4, "Volume Surge", text_color=color.white, text_size=size.small)
+    volSurge = volume / volumeMA
+    volColor = volSurge > volumeSurgeMult ? color.green : color.white
+    table.cell(infoPanel, 1, 4, str.tostring(volSurge, "#.##") + "x", text_color=volColor, text_size=size.small)
+    
+    table.cell(infoPanel, 0, 5, "Bullish Sweep", text_color=color.white, text_size=size.small)
+    table.cell(infoPanel, 1, 5, recentBullishSweep ? "Yes" : "No", text_color=recentBullishSweep ? color.green : color.white, text_size=size.small)
+    
+    table.cell(infoPanel, 0, 6, "Bearish Sweep", text_color=color.white, text_size=size.small)
+    table.cell(infoPanel, 1, 6, recentBearishSweep ? "Yes" : "No", text_color=recentBearishSweep ? color.red : color.white, text_size=size.small)
+    
+    table.cell(infoPanel, 0, 7, "FVG Type", text_color=color.white, text_size=size.small)
+    fvgColor = fvgType == "Bullish" ? color.green : fvgType == "Bearish" ? color.red : color.white
+    table.cell(infoPanel, 1, 7, fvgType, text_color=fvgColor, text_size=size.small)

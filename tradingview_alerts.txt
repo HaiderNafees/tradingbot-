@@ -1,0 +1,83 @@
+
+================================================================================
+TRADINGVIEW ALERT TEMPLATES - AAPL COMBINED STRATEGY (1d)
+================================================================================
+
+SETUP INSTRUCTIONS:
+1. Open TradingView chart for AAPL
+2. Set timeframe to 1d
+3. Add these indicators:
+   - RSI (14)
+   - Volume
+   - Moving Average (Simple, 20) for volume
+   - ATR (14) for volatility check
+
+================================================================================
+MOMENTUM BREAKOUT BUY SIGNAL ALERT CONDITION:
+================================================================================
+
+ Pine Script Condition:
+ 
+ // Momentum Breakout Buy Signal
+ close > ta.highest(close, 20)[1] and 
+ close <= ta.highest(close, 20)[2] and 
+ volume > ta.sma(volume, 20) * 1.5 and 
+ rsi(close, 14) >= 50 and 
+ rsi(close, 14) <= 75
+
+================================================================================
+MOMENTUM BREAKOUT SELL SIGNAL ALERT CONDITION:
+================================================================================
+
+ Pine Script Condition:
+ 
+ // Momentum Breakout Sell Signal
+ close < ta.lowest(close, 20)[1] and 
+ close >= ta.lowest(close, 20)[2] or 
+ rsi(close, 14) > 75
+
+================================================================================
+SMART MONEY CONCEPT (SMC) ALERT CONDITIONS:
+================================================================================
+
+For SMC analysis, manually check these on your chart:
+
+1. MARKET STRUCTURE:
+   - Identify swing highs and lows (use fractals or zigzag)
+   - Bullish: Higher highs + Higher lows
+   - Bearish: Lower highs + Lower lows
+
+2. ORDER BLOCKS:
+   - Look for strong down candles before up moves (bullish OB)
+   - Look for strong up candles before down moves (bearish OB)
+
+3. LIQUIDITY SWEEPS:
+   - Price breaks above recent swing high then reverses (bullish sweep)
+   - Price breaks below recent swing low then reverses (bearish sweep)
+
+4. FAIR VALUE GAPS (FVG):
+   - Gap between candle 1 high and candle 3 low (bullish FVG)
+   - Gap between candle 1 low and candle 3 high (bearish FVG)
+
+================================================================================
+COMBINED STRATEGY (HIGHEST WIN RATE):
+================================================================================
+
+For COMBINED mode, require BOTH Momentum AND SMC confirmation:
+1. Momentum signal triggers
+2. Manually verify SMC conditions align
+3. No opposing liquidity sweep
+4. Only enter if both agree on direction
+
+================================================================================
+RISK MANAGEMENT REMINDERS:
+================================================================================
+
+- Risk per trade: 2.0%
+- Stop Loss: 2.0%
+- Take Profit: 4.0%
+- Risk-Reward Ratio: 1:2
+- Daily Loss Limit: 5.0%
+- Weekly Loss Limit: 10.0%
+
+================================================================================
